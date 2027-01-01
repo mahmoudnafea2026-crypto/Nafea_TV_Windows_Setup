@@ -34,7 +34,7 @@ jobs:
           if ((Test-Path "icon.ico") -and -not (Test-Path "assets/icon.ico")) { Copy-Item "icon.ico" "assets/" }
 
           npm install
-          npm run build
+          npx electron-builder --win nsis --publish never
           $exe = Get-ChildItem -Path "dist" -Filter "*Setup*.exe" | Select-Object -First 1
           if (-not $exe) { $exe = Get-ChildItem -Path "dist" -Filter "*.exe" | Select-Object -First 1 }
           Copy-Item $exe.FullName "$env:GITHUB_WORKSPACE\Nafea-TV-Setup.exe"
