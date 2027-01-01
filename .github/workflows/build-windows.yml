@@ -1,0 +1,46 @@
+name: Build Nafea TV Windows Setup
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main", "master" ]
+
+jobs:
+  build-windows-setup:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Organize files and Build Windows Setup EXE
+        shell: pwsh
+        run: |
+          $pkg = Get-ChildItem -Recurse -Filter "package.json" | Select-Object -First 1
+          if (-not $pkg) { throw "package.json not found!" }
+          $projDir = $pkg.DirectoryName
+          Set-Location $projDir
+
+          New-Item -ItemType Directory -Force -Path "css","js","assets" | Out-Null
+          if ((Test-Path "styles.css") -and -not (Test-Path "css/styles.css")) { Copy-Item "styles.css" "css/" }
+          if ((Test-Path "app.js") -and -not (Test-Path "js/app.js")) { Copy-Item "app.js" "js/" }
+          if ((Test-Path "api.js") -and -not (Test-Path "js/api.js")) { Copy-Item "api.js" "js/" }
+          if ((Test-Path "i18n.js") -and -not (Test-Path "js/i18n.js")) { Copy-Item "i18n.js" "js/" }
+          if ((Test-Path "icon.png") -and -not (Test-Path "assets/icon.png")) { Copy-Item "icon.png" "assets/" }
+          if ((Test-Path "icon.ico") -and -not (Test-Path "assets/icon.ico")) { Copy-Item "icon.ico" "assets/" }
+
+          npm install
+          npm run build
+          $exe = Get-ChildItem -Path "dist" -Filter "*Setup*.exe" | Select-Object -First 1
+          if (-not $exe) { $exe = Get-ChildItem -Path "dist" -Filter "*.exe" | Select-Object -First 1 }
+          Copy-Item $exe.FullName "$env:GITHUB_WORKSPACE\Nafea-TV-Setup.exe"
+
+      - name: Upload Windows Setup Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nafea-TV-Windows-Setup
+          path: Nafea-TV-Setup.exe
