@@ -17,7 +17,6 @@ const MIME = {
   '.json': 'application/json'
 };
 
-// Track active live stream sockets so switching channels kills the old connection INSTANTLY
 let activeStreamReqs = new Set();
 
 function killAllStreams() {
@@ -27,7 +26,27 @@ function killAllStreams() {
   activeStreamReqs.clear();
 }
 
-function fetchUpstream(targetUrl, res, { isStream = false, rewriteM3u8 = false, port = 0, redirects = 0 } = {}) {
+function getDataFilePath() {
+  return path.join(app.getPath('userData'), 'nafea-tv-data.json');
+}
+
+function readSavedState() {
+  try {
+    const p = getDataFilePath();
+    if (fs.existsSync(p)) return fs.readFileSync(p, 'utf8');
+  } catch (_) {}
+  return '{}';
+}
+
+function writeSavedState(rawJson) {
+  try {
+    const p = getDataFilePath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, rawJson, 'utf8');
+  } catch (_) {}
+}
+
+function fetchUpstream(targetUrl, res, { isStream = false, rewriteM3u8 = false, port = 0, rangeHeader = null, redirects = 0 } = {}) {
   if (redirects > 6) {
     if (!res.headersSent) res.writeHead(502);
     return res.end('Too many redirects');
@@ -38,13 +57,17 @@ function fetchUpstream(targetUrl, res, { isStream = false, rewriteM3u8 = false, 
     return res.end('Invalid URL');
   }
 
+  const reqHeaders = {
+    'User-Agent': 'VLC/3.0.20 LibVLC/3.0.20',
+    'Accept': '*/*',
+    'Accept-Encoding': 'identity',
+    'Connection': 'close'
+  };
+  if (rangeHeader) reqHeaders['Range'] = rangeHeader;
+
   const client = parsed.protocol === 'https:' ? https : http;
   const req = client.get(parsed, {
-    headers: {
-      'User-Agent': 'VLC/3.0.20 LibVLC/3.0.20',
-      'Accept': '*/*',
-      'Connection': 'close'
-    },
+    headers: reqHeaders,
     rejectUnauthorized: false,
     timeout: 20000
   }, (upRes) => {
@@ -52,7 +75,7 @@ function fetchUpstream(targetUrl, res, { isStream = false, rewriteM3u8 = false, 
       const nextUrl = new URL(upRes.headers.location, parsed).toString();
       upRes.resume();
       activeStreamReqs.delete(req);
-      return fetchUpstream(nextUrl, res, { isStream, rewriteM3u8, port, redirects: redirects + 1 });
+      return fetchUpstream(nextUrl, res, { isStream, rewriteM3u8, port, rangeHeader, redirects: redirects + 1 });
     }
 
     const ct = (upRes.headers['content-type'] || '').toLowerCase();
@@ -64,16 +87,20 @@ function fetchUpstream(targetUrl, res, { isStream = false, rewriteM3u8 = false, 
       upRes.on('data', chunk => { body += chunk; });
       upRes.on('end', () => {
         activeStreamReqs.delete(req);
+        const toProxy = (u) => {
+          const abs = new URL(u, parsed).toString();
+          const isSub = abs.toLowerCase().includes('.m3u8');
+          return `http://127.0.0.1:${port}/${isSub ? 'hls' : 'seg'}?url=${encodeURIComponent(abs)}`;
+        };
         const rewritten = body.split(/\r?\n/).map(line => {
           const trimmed = line.trim();
-          if (!trimmed || trimmed.startsWith('#')) return line;
-          try {
-            const abs = new URL(trimmed, parsed).toString();
-            const isSubM3u8 = abs.toLowerCase().includes('.m3u8');
-            return `http://127.0.0.1:${port}/${isSubM3u8 ? 'hls' : 'seg'}?url=${encodeURIComponent(abs)}`;
-          } catch (_) {
-            return line;
+          if (!trimmed) return line;
+          if (trimmed.startsWith('#')) {
+            return line.replace(/URI="([^"]+)"/gi, (_, uri) => {
+              try { return `URI="${toProxy(uri)}"`; } catch (_) { return `URI="${uri}"`; }
+            });
           }
+          try { return toProxy(trimmed); } catch (_) { return line; }
         }).join('\n');
         res.writeHead(200, {
           'Content-Type': 'application/vnd.apple.mpegurl',
@@ -85,11 +112,16 @@ function fetchUpstream(targetUrl, res, { isStream = false, rewriteM3u8 = false, 
       return;
     }
 
-    res.writeHead(upRes.statusCode || 200, {
+    const outHeaders = {
       'Content-Type': upRes.headers['content-type'] || 'application/octet-stream',
       'Access-Control-Allow-Origin': '*',
       'Cache-Control': 'no-cache'
-    });
+    };
+    if (upRes.headers['content-length']) outHeaders['Content-Length'] = upRes.headers['content-length'];
+    if (upRes.headers['content-range']) outHeaders['Content-Range'] = upRes.headers['content-range'];
+    if (upRes.headers['accept-ranges']) outHeaders['Accept-Ranges'] = upRes.headers['accept-ranges'];
+
+    res.writeHead(upRes.statusCode || 200, outHeaders);
     upRes.pipe(res);
     upRes.on('end', () => activeStreamReqs.delete(req));
   });
@@ -121,6 +153,23 @@ function startLocalServer() {
     const server = http.createServer((req, res) => {
       const u = new URL(req.url, 'http://127.0.0.1');
 
+      if (u.pathname === '/state') {
+        if (req.method === 'GET') {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+          return res.end(readSavedState());
+        }
+        if (req.method === 'POST') {
+          let body = '';
+          req.on('data', chunk => { body += chunk; });
+          req.on('end', () => {
+            writeSavedState(body || '{}');
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end('{"ok":true}');
+          });
+          return;
+        }
+      }
+
       if (u.pathname === '/stop') {
         killAllStreams();
         res.writeHead(200, { 'Access-Control-Allow-Origin': '*' });
@@ -136,8 +185,8 @@ function startLocalServer() {
       if (u.pathname === '/stream') {
         const target = u.searchParams.get('url');
         if (!target) { res.writeHead(400); return res.end('Missing url'); }
-        killAllStreams(); // Immediately free single-connection IPTV slot!
-        return fetchUpstream(target, res, { isStream: true });
+        killAllStreams();
+        return fetchUpstream(target, res, { isStream: true, rangeHeader: req.headers['range'] || null });
       }
 
       if (u.pathname === '/hls') {
@@ -149,7 +198,7 @@ function startLocalServer() {
       if (u.pathname === '/seg') {
         const target = u.searchParams.get('url');
         if (!target) { res.writeHead(400); return res.end('Missing url'); }
-        return fetchUpstream(target, res, { isStream: true });
+        return fetchUpstream(target, res, { isStream: true, rangeHeader: req.headers['range'] || null });
       }
 
       let rel = decodeURIComponent(u.pathname === '/' ? '/index.html' : u.pathname);
