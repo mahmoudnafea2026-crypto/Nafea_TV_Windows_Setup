@@ -49,6 +49,38 @@
   }
 
   function save() {
+    const payload = JSON.stringify({
+      settings: state.settings,
+      playlists: state.playlists,
+      activePlaylistId: state.activePlaylistId,
+      favorites: state.favorites
+    });
+    try { localStorage.setItem(KEY, payload); } catch (_) {}
+    if (isLocal()) {
+      fetch('/state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload
+      }).catch(() => {});
+    }
+  }
+
+  async function load() {
+    try {
+      let raw = null;
+      if (isLocal()) {
+        const res = await fetch('/state');
+        if (res.ok) raw = await res.text();
+      }
+      if (!raw || raw === '{}') raw = localStorage.getItem(KEY);
+      if (!raw) return;
+      const d = JSON.parse(raw);
+      state.settings = { ...DEFAULT_SETTINGS, ...(d.settings || {}) };
+      state.playlists = Array.isArray(d.playlists) ? d.playlists : [];
+      state.activePlaylistId = d.activePlaylistId || null;
+      state.favorites = Array.isArray(d.favorites) ? d.favorites : [];
+    } catch (_) {}
+  }
     localStorage.setItem(KEY, JSON.stringify({
       settings: state.settings,
       playlists: state.playlists,
@@ -654,6 +686,11 @@
     });
   }
 
-  load(); bind(); applyLang();
+  (async () => {
+    await load();
+    bind();
+    applyLang();
+    if (state.activePlaylistId) loadPlaylist(state.activePlaylistId);
+  })();
   if (state.activePlaylistId) loadPlaylist(state.activePlaylistId);
 })();
